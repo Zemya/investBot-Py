@@ -6,6 +6,7 @@ import psutil
 from datetime import datetime, timedelta
 import pytz
 import pandas as pd
+import yfinance as yf
 from dotenv import load_dotenv
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest
@@ -19,7 +20,7 @@ from alpaca.data.enums import DataFeed
 # Load environment variables
 # -------------------------------
 load_dotenv()
-API_KEY = os.getenv("ALPACA_KEY")
+API_KEY    = os.getenv("ALPACA_KEY")
 API_SECRET = os.getenv("ALPACA_SECRET")
 
 # -------------------------------
@@ -42,12 +43,12 @@ logging.info("Day-trading bot started")
 # Alpaca Clients
 # -------------------------------
 trading_client = TradingClient(API_KEY, API_SECRET, paper=True)
-data_client = StockHistoricalDataClient(API_KEY, API_SECRET)
+data_client    = StockHistoricalDataClient(API_KEY, API_SECRET)
 
 # -------------------------------
 # SQLite database
 # -------------------------------
-conn = sqlite3.connect("trades.db")
+conn   = sqlite3.connect("trades.db")
 cursor = conn.cursor()
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS trades
@@ -56,20 +57,11 @@ CREATE TABLE IF NOT EXISTS trades
 conn.commit()
 
 # -------------------------------
-# Trading universe
+# State
 # -------------------------------
-tickers = [
-    "TSLA",
-    "NVDA",
-    "AMD",
-    "AAPL",
-    "GOOGL",
-    "AMZN",
-    "META"
-]
-
-# Track last processed bar per ticker
-last_bar_time = {}
+last_bar_time  = {}   # dedup processed bars per ticker
+tickers        = []   # populated fresh each trading day
+watchlist_date = None # tracks which date the watchlist was built for
 
 # -------------------------------
 # Market hours helpers
@@ -84,11 +76,56 @@ def is_market_open():
     return ny.weekday() < 5 and open_time <= ny <= close_time
 
 def is_near_close():
-    """True when within 5 minutes of market close — trigger EOD flatten."""
-    ny = get_ny_time()
-    eod = ny.replace(hour=15, minute=55, second=0, microsecond=0)
-    close = ny.replace(hour=16, minute=0, second=0, microsecond=0)
+    """True when within 5 minutes of market close."""
+    ny    = get_ny_time()
+    eod   = ny.replace(hour=15, minute=55, second=0, microsecond=0)
+    close = ny.replace(hour=16, minute=0,  second=0, microsecond=0)
     return ny.weekday() < 5 and eod <= ny <= close
+
+# -------------------------------
+# Dynamic watchlist builder
+# -------------------------------
+def build_watchlist():
+    """
+    Pull the top 100 most active US stocks from Yahoo Finance.
+    Exclude anything priced under $5 (penny stocks).
+    Returns a list of ticker strings.
+    """
+    logging.info("Building watchlist from Yahoo Finance most active...")
+    try:
+        url    = "https://finance.yahoo.com/most-active/?count=100&offset=0"
+        tables = pd.read_html(url)
+        df     = tables[0]
+
+        symbol_col = [c for c in df.columns if "symbol" in c.lower() or "ticker" in c.lower()]
+        price_col  = [c for c in df.columns if "price" in c.lower()]
+
+        if not symbol_col or not price_col:
+            logging.error(f"Unexpected Yahoo Finance columns: {df.columns.tolist()}")
+            return []
+
+        df = df[[symbol_col[0], price_col[0]]].copy()
+        df.columns = ["symbol", "price"]
+
+        df["price"] = pd.to_numeric(
+            df["price"].astype(str).str.replace(",", "").str.replace("$", ""),
+            errors="coerce"
+        )
+
+        df = df.dropna(subset=["symbol", "price"])
+        df = df[df["price"] >= 5.0]
+        df = df[df["symbol"].str.match(r"^[A-Z]{1,5}$")]
+
+        watchlist = df["symbol"].tolist()[:100]
+        logging.info(f"Watchlist built: {len(watchlist)} tickers")
+        logging.info(f"Sample: {watchlist[:10]}")
+        return watchlist
+
+    except Exception as e:
+        logging.error(f"Watchlist build failed: {e}")
+        fallback = ["TSLA", "NVDA", "AMD", "AAPL", "GOOGL", "AMZN", "META", "MSFT"]
+        logging.warning(f"Using fallback watchlist: {fallback}")
+        return fallback
 
 # -------------------------------
 # Market data retrieval
@@ -174,20 +211,17 @@ def trading_logic(ticker):
     if price is None:
         return
 
-    # Skip if we already processed this bar
     if last_bar_time.get(ticker) == bar_time:
         return
     last_bar_time[ticker] = bar_time
 
     try:
-        account   = trading_client.get_account()
-        cash      = float(account.cash)
-        positions = trading_client.get_all_positions()
-        pos_qty   = next((float(p.qty) for p in positions if p.symbol == ticker), 0)
+        account      = trading_client.get_account()
+        cash         = float(account.cash)
+        positions    = trading_client.get_all_positions()
+        pos_qty      = next((float(p.qty) for p in positions if p.symbol == ticker), 0)
         has_position = pos_qty > 0
 
-        # --- Signal logic ---
-        # BUY: short EMA crossed above long EMA (momentum) AND volume threshold
         ema_crossover = ema_5 > ema_10
         buy_signal    = ema_crossover and (volume > 100_000)
 
@@ -201,13 +235,13 @@ def trading_logic(ticker):
         # BUY
         # -----------------
         if buy_signal and not has_position:
-            risk_per_trade = cash * 0.02        # 2% of cash per trade
+            risk_per_trade = cash * 0.02
             qty = int(risk_per_trade / price)
             if qty <= 0:
                 logging.warning(f"{ticker} | Qty=0, skipping buy (cash={cash:.2f})")
                 return
 
-            order = MarketOrderRequest(         # <-- indentation was broken here
+            order = MarketOrderRequest(
                 symbol=ticker,
                 qty=qty,
                 side=OrderSide.BUY,
@@ -230,16 +264,14 @@ def trading_logic(ticker):
             )
             pnl_pct = (price - avg_entry) / avg_entry
 
-            # Take profit at +1.5%, stop loss at -1%
-            take_profit = pnl_pct >  0.015
-            stop_loss   = pnl_pct < -0.010
-            # Also exit if EMA momentum reverses
+            take_profit   = pnl_pct >  0.015
+            stop_loss     = pnl_pct < -0.010
             momentum_exit = ema_5 < ema_10
 
             if take_profit or stop_loss or momentum_exit:
                 reason = (
-                    "take_profit" if take_profit else
-                    "stop_loss"   if stop_loss   else
+                    "take_profit"   if take_profit   else
+                    "stop_loss"     if stop_loss     else
                     "momentum_exit"
                 )
                 order = MarketOrderRequest(
@@ -267,15 +299,22 @@ def trading_logic(ticker):
 # -------------------------------
 if __name__ == "__main__":
     logging.info("Trading loop active")
-    eod_done = False  # prevent repeated EOD flattens
+    eod_done = False
 
     while True:
         try:
-            ny_date = get_ny_time().date()
+            ny    = get_ny_time()
+            today = ny.date()
 
-            # Reset EOD flag on a new trading day
-            if eod_done and get_ny_time().hour < 9:
+            # Reset EOD flag at the start of each new day
+            if eod_done and ny.hour < 9:
                 eod_done = False
+
+            # Build/refresh watchlist once per trading day at market open
+            if is_market_open() and watchlist_date != today:
+                tickers        = build_watchlist()
+                watchlist_date = today
+                last_bar_time.clear()
 
             if is_near_close() and not eod_done:
                 logging.info("Approaching market close — flattening all positions")
@@ -283,12 +322,14 @@ if __name__ == "__main__":
                 eod_done = True
 
             elif is_market_open() and not eod_done:
-                for ticker in tickers:
-                    trading_logic(ticker)
+                if not tickers:
+                    logging.warning("Watchlist empty — skipping cycle")
+                else:
+                    for ticker in tickers:
+                        trading_logic(ticker)
             else:
                 logging.info("Market closed — sleeping")
 
-            # Memory guard
             if psutil.virtual_memory().percent > 85:
                 logging.warning("High RAM usage, pausing 5 min")
                 time.sleep(300)
